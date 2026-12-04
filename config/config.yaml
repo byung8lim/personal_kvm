@@ -65,3 +65,23 @@ networks:
     dns: null
     pool_start: "10.10.70.101"
     pool_end: "10.10.70.250"
+
+# VM 생성·리사이즈 입력 검증에 사용하는 하한/상한 (0 추가디스크 제외).
+# 각 min 값은 반드시 대응되는 max 값 이하여야 하며, 위반 시 서비스 시작이 거부됩니다.
+instance:
+  vcore_min: 1
+  vcore_max: 10
+  memory_gb_min: 1
+  memory_gb_max: 32
+  root_disk_gb_min: 30
+  root_disk_gb_max: 100
+  extra_disk_gb_min: 30
+  extra_disk_gb_max: 200
+
+# 관리자 및 게스트 초기 비밀번호 정책.
+# policy: SIMPLE | ALPHANUM | ALPHANUM_MIXCASE | COMPLEX.
+# 운영 환경에서는 COMPLEX 를 권장합니다. 보안 안전장치로 min_length 하한 8 이 코드에서 적용됩니다.
+user_password:
+  min_length: 8
+  max_length: 12
+  policy: SIMPLE

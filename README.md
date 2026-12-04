@@ -22,8 +22,8 @@ Personal KVM Service는 **한 대의 Linux 서버에서 여러 가상머신(VM)�
 | 기능 | 설명 |
 |---|---|
 | VM 생성 | 준비 상태(`READY`)의 OS 이미지 선택, VM 이름과 게스트 관리자 계정 설정, CPU·메모리·네트워크·볼륨 할당 |
-| 사양 설정 | VM당 vCPU **1~4개**, 메모리 **1~8GB**, 루트 디스크 **10~100GB** 설정(서버 입력 검증 기준) |
-| 추가 디스크 | 생성 시 추가 디스크 **0GB(없음) 또는 10~100GB** 선택. 별도 디스크 관리 기능으로 볼륨 연결 가능 |
+| 사양 설정 | VM당 vCPU·메모리·루트 디스크 범위를 `config/config.yaml`의 `instance:` 블록에서 설정. 기본값 vCPU **1~10개**, 메모리 **1~32GB**, 루트 디스크 **30~100GB** |
+| 추가 디스크 | 생성 시 추가 디스크 **0GB(없음) 또는 설정된 범위(기본 30~200GB)** 선택. 별도 디스크 관리 기능으로 볼륨 연결 가능 |
 | 초기 OS 설정 | cloud-init을 사용하여 게스트 계정, 초기 암호, 네트워크 주소 등 구성 |
 | 실행 관리 | VM 시작·정지·강제 정지·삭제 및 **정지 상태에서** CPU/메모리 크기 조정 |
 | 생성 진행 상태 | 요청별 작업 ID, 생성 단계, 성공·실패와 오류 내용을 조회하여 문제 분석 지원 |
@@ -97,9 +97,51 @@ NFS는 여러 VM이 네트워크를 통해 같은 디렉터리에 접근하는 �
 
 기본 OS 이미지의 다운로드 여부는 설치 옵션에 따라 달라집니다. 이미지가 없거나 `READY`가 아니면 VM 생성 전에 이미지 상태를 확인해야 합니다.
 
-## 3. Personal KVM Service 설치 가이드
+## 3. 설정 파일 가이드
 
-### 3.1 설치 전 준비
+서비스 설정은 `/etc/personal-kvm/config.yaml`에 저장됩니다. 주요 설정 블록은 다음과 같습니다.
+
+### instance — VM 인스턴스 한계값
+
+```yaml
+instance:
+  vcore_min: 1        # VM 생성·조정 시 vCPU 최소값
+  vcore_max: 10       # VM 생성·조정 시 vCPU 최대값
+  memory_gb_min: 1    # 메모리(GB) 최소값
+  memory_gb_max: 32   # 메모리(GB) 최대값
+  root_disk_gb_min: 30   # 루트 디스크(GB) 최소값
+  root_disk_gb_max: 100  # 루트 디스크(GB) 최대값
+  extra_disk_gb_min: 30  # 추가 디스크(GB) 최소값 (0=없음은 별도 허용)
+  extra_disk_gb_max: 200 # 추가 디스크(GB) 최대값
+```
+
+각 `*_min`은 해당 `*_max` 이하여야 합니다. 위반 시 서비스 시작이 거부됩니다.
+
+### user_password — 비밀번호 정책
+
+```yaml
+user_password:
+  min_length: 8    # 비밀번호 최소 길이 (코드 하한 8자 — 설정이 낮아도 8이 적용됨)
+  max_length: 12   # 비밀번호 최대 길이
+  policy: SIMPLE   # SIMPLE | ALPHANUM | ALPHANUM_MIXCASE | COMPLEX
+```
+
+| 정책 | 조건 |
+|---|---|
+| `SIMPLE` | 길이만 검증 |
+| `ALPHANUM` | 길이 + 숫자·영문자 각 1자 이상 |
+| `ALPHANUM_MIXCASE` | 길이 + 숫자·대문자·소문자 각 1자 이상 |
+| `COMPLEX` | 길이 + 숫자·대문자·소문자·특수문자 각 1자 이상 |
+
+> **운영 환경에서는 `COMPLEX` 정책을 권장합니다.** 기본값 `SIMPLE`은 초기 구축 편의를 위한 설정입니다.
+
+### 업그레이드 시 설정 보존
+
+`scripts/install.sh`를 재실행하면 기존 `config.yaml`은 타임스탬프 `.bak-<timestamp>` 파일로 백업되고, 새 버전에 추가된 항목만 병합됩니다. 기존 운영자 설정은 덮어쓰지 않습니다. 병합 내역은 `/var/lib/personal-kvm/install-state/config-merge-summary.log`에 기록됩니다.
+
+## 4. Personal KVM Service 설치 가이드
+
+### 4.1 설치 전 준비
 
 1. **전용 시험 서버**에서 Rocky Linux 9.x 또는 10.x, BIOS/UEFI의 가상화 기능(VT-x/AMD-V), 인터넷/패키지 저장소 및 사용 가능한 디스크를 확인합니다.
 2. 물리 NIC·호스트 IP·게이트웨이와 기존 libvirt VM, 네트워크, DB, nginx, 스토리지의 사용 여부를 조사합니다.
@@ -108,7 +150,7 @@ NFS는 여러 VM이 네트워크를 통해 같은 디렉터리에 접근하는 �
 
 설치 스크립트는 호스트 환경에 따라 패키지와 서비스를 확인하지만 네트워크·DB·nginx·방화벽 등 시스템 설정을 변경합니다. [Rocky 9/10 호환성 주의사항](ROCKY_9_10_SUPPORT.md)을 먼저 읽으십시오.
 
-### 3.2 소스 내려받기 및 사전 검사
+### 4.2 소스 내려받기 및 사전 검사
 
 ```bash
 git clone https://github.com/byung8lim/personal_kvm.git
@@ -120,7 +162,7 @@ sudo bash scripts/preflight_check.sh
 
 `main` 브랜치는 개발이 계속되는 코드입니다. 시험 결과를 재현하려면 설치 당시의 **커밋 SHA**를 기록하십시오.
 
-### 3.3 기본 서비스 설치
+### 4.3 기본 서비스 설치
 
 ```bash
 sudo bash scripts/install.sh
@@ -145,7 +187,7 @@ sudo cat /etc/personal-kvm/install-summary
 sudo cat /etc/personal-kvm/.initial_admin_password
 ```
 
-### 3.4 선택 서비스 구성
+### 4.4 선택 서비스 구성
 
 - **BIND9 DNS:** 설치 시 `PKVM_SETUP_BIND9=1`과 필수 Zone/IP 환경변수를 명시하면 설정 절차를 실행합니다. 자세한 내용은 [BIND9 설정 가이드](docs/BIND9_SETUP.md)를 참조하십시오.
 - **L4 HAProxy:** 별도 패키지/서비스 설정 후 `sudo bash /opt/personal-kvm/scripts/setup_lb.sh haproxy 8404`를 수행하고 웹 콘솔에서 리스너와 백엔드를 정의·적용합니다. 실제 리스너 포트는 서비스 정의에서 지정합니다.
@@ -154,7 +196,7 @@ sudo cat /etc/personal-kvm/.initial_admin_password
 
 위 명령의 네트워크/Zone/경로는 **예시가 아닌 실제 서버 환경에 맞게 결정**해야 합니다. 기존 운영 서비스와 충돌하지 않는지 먼저 확인하십시오.
 
-### 3.5 설치 결과 확인 및 장애 진단
+### 4.5 설치 결과 확인 및 장애 진단
 
 ```bash
 sudo systemctl is-active pkvm-backend pkvm-lb-agent nginx
@@ -172,7 +214,7 @@ sudo journalctl -u pkvm-lb-agent -n 100 --no-pager
 
 로그를 공유할 때는 비밀번호·인증 토큰·내부 IP 등 민감한 정보를 제거하십시오. 원인을 수정한 뒤 재실행할 수 있지만 **기존 VM과 데이터가 있는 서버에서는 재설치·제거 전에 반드시 영향도를 확인**해야 합니다.
 
-### 3.6 기능 검증과 상세 문서
+### 4.6 기능 검증과 상세 문서
 
 - [v0.1.9 서버 설치·디버깅 가이드](docs/V0.1.9_SERVER_DEBUG_GUIDE.md)
 - [v0.1.9 구현 및 검증 보고서](docs/V0.1.9_구현_및_검증_보고서.md)

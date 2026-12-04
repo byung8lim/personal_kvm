@@ -408,8 +408,87 @@ chmod 0770 /data/images /data/instances /data2/disks
 
 mkdir -p /etc/personal-kvm /opt/personal-kvm
 
+# Merge-only upgrade path for /etc/personal-kvm/config.yaml: a running
+# deployment's operator-edited values must not be overwritten by a package
+# refresh, so first back up the live file and then add only keys that the
+# running config is missing. The source-tree config.yaml still copies the
+# other config/* assets.
+EXISTING_CONFIG=/etc/personal-kvm/config.yaml
+EXISTING_CONFIG_BACKUP=""
+if [ -f "${EXISTING_CONFIG}" ]; then
+    EXISTING_CONFIG_BACKUP="${EXISTING_CONFIG}.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -a "${EXISTING_CONFIG}" "${EXISTING_CONFIG_BACKUP}"
+    echo "[설정] 기존 config.yaml 백업: ${EXISTING_CONFIG_BACKUP}"
+fi
+
 if [ -d "${PROJECT_ROOT}/config" ]; then
-    cp -rf "${PROJECT_ROOT}/config/." /etc/personal-kvm/
+    if [ -f "${EXISTING_CONFIG}" ]; then
+        # Copy everything except config.yaml; config.yaml is handled by merge.
+        for item in "${PROJECT_ROOT}/config"/*; do
+            base="$(basename "${item}")"
+            if [ "${base}" = config.yaml ]; then continue; fi
+            cp -rf "${item}" "/etc/personal-kvm/${base}"
+        done
+    else
+        cp -rf "${PROJECT_ROOT}/config/." /etc/personal-kvm/
+    fi
+fi
+
+# If /etc/personal-kvm/config.yaml already existed, additively merge only the
+# keys from the shipped template that the running config is missing. Never
+# overwrite existing operator values. The merge result is printed so the
+# operator can verify which new keys were added.
+if [ -n "${EXISTING_CONFIG_BACKUP}" ]; then
+    MERGE_SUMMARY_FILE="${INSTALL_STATE_DIR}/config-merge-summary.log"
+    if ! python3 - "${EXISTING_CONFIG}" "${PROJECT_ROOT}/config/config.yaml" "${MERGE_SUMMARY_FILE}" <<'PY_CONFIG_MERGE'
+import sys, yaml
+from pathlib import Path
+
+existing_path, template_path, summary_path = sys.argv[1:]
+with open(existing_path, encoding="utf-8") as handle:
+    existing = yaml.safe_load(handle) or {}
+with open(template_path, encoding="utf-8") as handle:
+    template = yaml.safe_load(handle) or {}
+
+added = []
+
+def merge_missing(existing_node, template_node, path):
+    if not isinstance(existing_node, dict) or not isinstance(template_node, dict):
+        return
+    for key, template_value in template_node.items():
+        full = f"{path}.{key}" if path else key
+        if key not in existing_node:
+            existing_node[key] = template_value
+            added.append(full)
+        else:
+            merge_missing(existing_node[key], template_value, full)
+
+merge_missing(existing, template, "")
+
+tmp = Path(existing_path).with_suffix(".yaml.merge-tmp")
+with tmp.open("w", encoding="utf-8") as handle:
+    yaml.safe_dump(existing, handle, allow_unicode=True, sort_keys=False)
+tmp.replace(existing_path)
+
+with open(summary_path, "w", encoding="utf-8") as handle:
+    if added:
+        handle.write("Added keys:\n")
+        for key in added:
+            handle.write(f"  - {key}\n")
+    else:
+        handle.write("No new keys added; existing config already current.\n")
+print("[설정] 병합 추가된 키:")
+if added:
+    for key in added:
+        print(f"  - {key}")
+else:
+    print("  (없음)")
+PY_CONFIG_MERGE
+    then
+        echo "[오류] config.yaml 안전 병합에 실패했습니다. 백업 복원 후 재시도하세요: ${EXISTING_CONFIG_BACKUP}" >&2
+        cp -a "${EXISTING_CONFIG_BACKUP}" "${EXISTING_CONFIG}"
+        exit 1
+    fi
 fi
 
 # Persist the host values detected before installation.  Keeping the sample
@@ -540,11 +619,96 @@ if grep -q '^JWT_SECRET_KEY=personal-kvm-super-secret' /etc/personal-kvm/.env; t
 fi
 
 ADMIN_PASSWORD_GENERATED=0
+# Generate or validate the initial admin password against
+# user_password.policy so install.sh respects the configured policy instead of
+# emitting a weak default that a later login would reject.
+generate_policy_password() {
+    python3 - /etc/personal-kvm/config.yaml <<'PY_ADMIN_GEN'
+import sys, secrets, string, yaml
+with open(sys.argv[1], encoding="utf-8") as handle:
+    cfg = yaml.safe_load(handle) or {}
+pw_cfg = cfg.get("user_password") or {}
+# A code-level floor keeps misconfigured min_length < 8 from weakening the
+# initial admin password.
+min_len = max(int(pw_cfg.get("min_length", 8)), 8)
+max_len = int(pw_cfg.get("max_length", 12))
+policy = (pw_cfg.get("policy") or "SIMPLE").upper()
+length = min(max(min_len, 12), max_len)
+if policy == "COMPLEX":
+    required = [
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.digits),
+        secrets.choice("!@#$%^&*"),
+    ]
+    pool = string.ascii_letters + string.digits + "!@#$%^&*"
+elif policy == "ALPHANUM_MIXCASE":
+    required = [
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.digits),
+    ]
+    pool = string.ascii_letters + string.digits
+elif policy == "ALPHANUM":
+    required = [
+        secrets.choice(string.ascii_letters),
+        secrets.choice(string.digits),
+    ]
+    pool = string.ascii_letters + string.digits
+else:
+    required = []
+    pool = string.ascii_letters + string.digits
+length = max(length, len(required))
+rest = [secrets.choice(pool) for _ in range(length - len(required))]
+chars = required + rest
+secrets.SystemRandom().shuffle(chars)
+print("".join(chars))
+PY_ADMIN_GEN
+}
+validate_policy_password() {
+    local candidate="$1"
+    python3 - /etc/personal-kvm/config.yaml "${candidate}" <<'PY_ADMIN_VALIDATE'
+import sys, yaml
+with open(sys.argv[1], encoding="utf-8") as handle:
+    cfg = yaml.safe_load(handle) or {}
+pw_cfg = cfg.get("user_password") or {}
+min_len = max(int(pw_cfg.get("min_length", 8)), 8)
+max_len = int(pw_cfg.get("max_length", 12))
+policy = (pw_cfg.get("policy") or "SIMPLE").upper()
+pw = sys.argv[2]
+if not min_len <= len(pw) <= max_len:
+    sys.exit(f"비밀번호는 {min_len}~{max_len}자여야 합니다.")
+has_digit = any(c.isdigit() for c in pw)
+has_lower = any(c.islower() for c in pw)
+has_upper = any(c.isupper() for c in pw)
+has_alpha = has_lower or has_upper
+has_symbol = any((not c.isalnum()) and (not c.isspace()) for c in pw)
+if policy == "ALPHANUM" and not (has_digit and has_alpha):
+    sys.exit("숫자와 영문자를 포함해야 합니다.")
+if policy == "ALPHANUM_MIXCASE" and not (has_digit and has_lower and has_upper):
+    sys.exit("숫자, 대문자, 소문자를 포함해야 합니다.")
+if policy == "COMPLEX" and not (has_digit and has_lower and has_upper and has_symbol):
+    sys.exit("숫자, 대문자, 소문자, 특수문자를 모두 포함해야 합니다.")
+PY_ADMIN_VALIDATE
+}
+if [ -n "${ADMIN_PASS}" ]; then
+    if ! validate_policy_password "${ADMIN_PASS}"; then
+        echo "[오류] PKVM_ADMIN_PASS가 현재 user_password.policy 를 충족하지 않습니다." >&2
+        exit 1
+    fi
+fi
 if [ -z "${ADMIN_PASS}" ]; then
     if [ -f /etc/personal-kvm/.initial_admin_password ]; then
         ADMIN_PASS="$(tr -d '\r\n' < /etc/personal-kvm/.initial_admin_password)"
+        if ! validate_policy_password "${ADMIN_PASS}"; then
+            echo "[마이그레이션] 기존 초기 비밀번호가 현재 정책을 충족하지 않아 재생성합니다."
+            ADMIN_PASS="$(generate_policy_password)"
+            printf '%s\n' "${ADMIN_PASS}" > /etc/personal-kvm/.initial_admin_password
+            chmod 0600 /etc/personal-kvm/.initial_admin_password
+            ADMIN_PASSWORD_GENERATED=1
+        fi
     else
-        ADMIN_PASS="$(od -An -N 18 -tx1 /dev/urandom | tr -d ' \n')"
+        ADMIN_PASS="$(generate_policy_password)"
         printf '%s\n' "${ADMIN_PASS}" > /etc/personal-kvm/.initial_admin_password
         chmod 0600 /etc/personal-kvm/.initial_admin_password
         ADMIN_PASSWORD_GENERATED=1
