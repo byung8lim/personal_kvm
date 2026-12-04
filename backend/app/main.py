@@ -28,8 +28,17 @@ from app.services.lb_agent_client import request as lb_agent_request
 from app.services.lb_dns import binding_for as lb_dns_binding, ensure_a as ensure_lb_dns, remove_a_if_owned
 from app.schemas.requests import LoginReq, ChangePasswordReq, CreateInstanceReq, CreateDiskReq, ResizeInstanceReq, DiskActionReq
 from app.core.runtime_config import runtime_config, storage_path
+from app.core.limits import ConfigValidationError, get_limits, load_limits, set_limits
 
 vm_provisioner = VmProvisioner(libvirt_service)
+
+# Eagerly load and validate configurable instance/password limits so a
+# malformed config.yaml fails service start with one clear message instead of
+# triggering per-request errors later.
+try:
+    set_limits(load_limits())
+except ConfigValidationError as exc:
+    raise RuntimeError(str(exc)) from exc
 
 
 def configured_ddns():
@@ -557,6 +566,24 @@ def change_password(req: ChangePasswordReq, username: str = Depends(require_admi
     db.commit()
     return {"status": "ok"}
 
+@app.get("/api/v1/limits")
+def get_configured_limits(_admin: str = Depends(require_active_admin)):
+    """Public-facing view of the currently applied instance/password limits.
+
+    Password material is never returned - only the policy name and the length
+    bounds the frontend needs to render input validation hints.
+    """
+    limits = get_limits()
+    return {
+        "instance": limits.instance.model_dump(),
+        "user_password": {
+            "min_length": limits.user_password.min_length,
+            "max_length": limits.user_password.max_length,
+            "effective_min_length": limits.user_password.effective_min_length,
+            "policy": limits.user_password.policy.value,
+        },
+    }
+
 @app.get("/api/v1/dashboard")
 def get_dashboard(db: Session = Depends(get_db), _admin: str = Depends(require_active_admin)):
     cpu_cores = psutil.cpu_count(logical=True) or 8
@@ -704,8 +731,12 @@ def list_instance_operations(db: Session = Depends(get_db), _admin: str = Depend
 
 @app.post("/api/v1/instances", status_code=202)
 def create_instance(req: CreateInstanceReq, db: Session = Depends(get_db), _admin: str = Depends(require_active_admin)):
-    if 0 < req.extra_disk_gb < 10:
-        raise HTTPException(status_code=422, detail="추가 디스크는 0 또는 10~100GB여야 합니다.")
+    inst_limits = get_limits().instance
+    if 0 < req.extra_disk_gb < inst_limits.extra_disk_gb_min:
+        raise HTTPException(
+            status_code=422,
+            detail=f"추가 디스크는 0 또는 {inst_limits.extra_disk_gb_min}~{inst_limits.extra_disk_gb_max}GB여야 합니다.",
+        )
     if not req.public_net_type and not req.internal_network:
         raise HTTPException(status_code=422, detail="Public/NAT 또는 내부서비스 네트워크를 하나 이상 선택해야 합니다.")
     image = db.query(OsImage).filter(OsImage.id == req.os_image_id, OsImage.status == "READY").first()
@@ -839,7 +870,7 @@ def create_instance(req: CreateInstanceReq, db: Session = Depends(get_db), _admi
             is_assigned=1, instance_id=inst.id, target_dev="vda", status="IN_USE")
     db.add(root_disk)
     extra_disk = None
-    if req.extra_disk_gb and req.extra_disk_gb >= 10:
+    if req.extra_disk_gb and req.extra_disk_gb >= inst_limits.extra_disk_gb_min:
         extra_disk = VirtualDisk(
                 disk_uuid=str(uuid.uuid4()), disk_name=f"{req.name}-extra", pool_id=extra_pool.id,
                 disk_role="EXTRA", size_gb=req.extra_disk_gb, file_path=extra_path,
@@ -1021,8 +1052,18 @@ def instance_action(instance_id: int, action: str, force: bool = False, db: Sess
 
 @app.post("/api/v1/instances/{instance_id}/resize")
 def resize_instance(instance_id: int, req: ResizeInstanceReq, db: Session = Depends(get_db), _admin: str = Depends(require_active_admin)):
-    if not 1 <= req.vcores <= 4 or not 1 <= req.memory_gb <= 8:
-        raise HTTPException(status_code=422, detail="VCore는 1~4, 메모리는 1~8GB 범위여야 합니다.")
+    # Pydantic validation already enforces the configured ranges; this guard
+    # is defense-in-depth in case a caller bypasses the schema.
+    inst_limits = get_limits().instance
+    if (not inst_limits.vcore_min <= req.vcores <= inst_limits.vcore_max
+            or not inst_limits.memory_gb_min <= req.memory_gb <= inst_limits.memory_gb_max):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"VCore는 {inst_limits.vcore_min}~{inst_limits.vcore_max}, "
+                f"메모리는 {inst_limits.memory_gb_min}~{inst_limits.memory_gb_max}GB 범위여야 합니다."
+            ),
+        )
     inst = db.query(Instance).filter(Instance.id == instance_id, Instance.state != "DELETED").with_for_update().first()
     if not inst:
         raise HTTPException(status_code=404, detail="인스턴스를 찾을 수 없습니다.")
